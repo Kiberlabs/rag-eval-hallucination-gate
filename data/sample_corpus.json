@@ -1,0 +1,28 @@
+{
+  "chunks": [
+    {
+      "doc_id": "POL-GDPR-2026",
+      "section": "art-33",
+      "title": "EU Personal Data Breach Notification SLA",
+      "content": "Under GDPR Article 33, processors operating Supabase Row Level Security must notify the data controller within 72 hours of confirming a personal data breach affecting EU records. Audit logs are retained for 365 days in encrypted PostgreSQL storage."
+    },
+    {
+      "doc_id": "OPS-PROFIT-2026",
+      "section": "sec-2.1",
+      "title": "Marketplace Commission and Return Reserve",
+      "content": "ShopProfitLabs catalog pricing reserves 12% for marketplace commission and 4% for return allowance. Standard payouts settle in EUR via SEPA within 5 business days; wire transfers below 250 EUR are not allowed."
+    },
+    {
+      "doc_id": "SUPA-ARCH-2026",
+      "section": "sec-4.2",
+      "title": "Tenant Isolation and pgvector Indexing",
+      "content": "Multi-tenant RAG queries in Supabase must filter by tenant_id via JWT claims before pgvector cosine similarity scoring. Unauthenticated requests are strictly prohibited and return HTTP 401."
+    },
+    {
+      "doc_id": "SLA-SUPPORT-2026",
+      "section": "sec-1.3",
+      "title": "Bilingual Support Escalation (ES/EN)",
+      "content": "Las incidencias críticas P1 requieren respuesta inicial en 15 minutos y escalado automático a ingeniería de guardia mediante webhook HMAC."
+    }
+  ]
+}

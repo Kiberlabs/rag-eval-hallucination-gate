@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "case_id": "eval-pass-gdpr-sla",
+      "question": "What is the GDPR breach notification deadline for Supabase EU records?",
+      "answer": "Under GDPR, processors using Supabase Row Level Security must notify the data controller within 72 hours of confirming a personal data breach affecting EU records [POL-GDPR-2026#art-33].",
+      "expected_verdict": "PASS"
+    },
+    {
+      "case_id": "eval-pass-bilingual-p1",
+      "question": "¿Cuál es el tiempo de respuesta inicial para incidencias críticas P1?",
+      "answer": "Las incidencias críticas P1 requieren respuesta inicial en 15 minutos con escalado automático mediante webhook HMAC [SLA-SUPPORT-2026#sec-1.3].",
+      "expected_verdict": "PASS"
+    },
+    {
+      "case_id": "eval-abstain-unknown-topic",
+      "question": "Does ShopProfitLabs reimburse cryptocurrency gas fees?",
+      "answer": "INSUFFICIENT_EVIDENCE: No verified section in the indexed corpus covers cryptocurrency gas fee reimbursement.",
+      "expected_verdict": "ABSTAIN"
+    },
+    {
+      "case_id": "eval-blocked-fabricated-number",
+      "question": "What percentage does ShopProfitLabs reserve for marketplace commission?",
+      "answer": "ShopProfitLabs reserves 18% for marketplace commission and 4% for return allowance [OPS-PROFIT-2026#sec-2.1].",
+      "expected_verdict": "HALLUCINATION_BLOCKED"
+    },
+    {
+      "case_id": "eval-blocked-unknown-citation",
+      "question": "How are multi-tenant pgvector queries isolated in Supabase?",
+      "answer": "Multi-tenant pgvector queries filter by tenant_id before scoring [SUPA-ARCH-2026#sec-99].",
+      "expected_verdict": "HALLUCINATION_BLOCKED"
+    }
+  ]
+}
