@@ -459,3 +459,53 @@ def test_round1_adversarial_verifier_regressions() -> None:
         )
         assert r_uminus.verdict == Verdict.HALLUCINATION_BLOCKED
         assert "-12%" in r_uminus.unsupported_numbers
+
+
+def test_leading_zero_eu_decimal_and_thousands_disambiguation() -> None:
+    assert extract_numbers("0,125") == [("0.125", "plain", "0,125")]
+    assert extract_numbers("-0,005") == [("-0.005", "plain", "-0,005")]
+    assert extract_numbers("\u22120,005") == [("-0.005", "plain", "-0,005")]
+    assert extract_numbers("0,125 EUR") == [("0.125", "eur", "0,125 EUR")]
+    assert extract_numbers("1,2345") == [("1.2345", "plain", "1,2345")]
+    assert extract_numbers("0,000") == [("0", "plain", "0,000")]
+    assert extract_numbers("-0,000") == [("0", "plain", "-0,000")]
+    assert extract_numbers("00,125") == [("0.125", "plain", "00,125")]
+    assert extract_numbers("1.250,50") == [("1250.5", "plain", "1.250,50")]
+    assert extract_numbers("12,500") == [("12500", "plain", "12,500")]
+    assert extract_numbers("1,250.50") == [("1250.5", "plain", "1,250.50")]
+    assert extract_numbers("0.125") == [("0.125", "plain", "0.125")]
+    assert extract_numbers("1.250") == [("1250", "plain", "1.250")]
+    assert extract_numbers("\u221212%") == [("-12", "percent", "-12%")]
+    assert extract_numbers("1.000.000") == [("1000000", "plain", "1.000.000")]
+    assert extract_numbers("100,000") == [("100000", "plain", "100,000")]
+
+    with _seeded_store() as store:
+        store.upsert_chunk(
+            "FX-1",
+            "s1",
+            "Transfer fee is 0.125 EUR and tolerance is -0.005.",
+        )
+        store.upsert_chunk(
+            "FX-2",
+            "s1",
+            "Transfer fee is 125 EUR.",
+        )
+        r_eu_ok = evaluate_case(
+            store,
+            "Fee?",
+            "Transfer fee is 0,125 EUR with tolerance \u22120,005 [FX-1#s1].",
+        )
+        r_eu_vs_125 = evaluate_case(
+            store,
+            "Fee?",
+            "Transfer fee is 0,125 EUR [FX-2#s1].",
+        )
+        r_neg_zero = evaluate_case(
+            store,
+            "Tolerance?",
+            "Transfer fee tolerance is -0,005 [FX-1#s1].",
+        )
+        assert r_eu_ok.verdict == Verdict.PASS
+        assert r_eu_vs_125.verdict == Verdict.HALLUCINATION_BLOCKED
+        assert "0,125 EUR" in r_eu_vs_125.unsupported_numbers
+        assert r_neg_zero.verdict == Verdict.PASS

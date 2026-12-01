@@ -206,11 +206,11 @@ def extract_citations(text: str) -> tuple[list[tuple[str, str]], list[str]]:
 def _canonical_number(raw_num: str) -> str | None:
     if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+", raw_num):
         candidate = raw_num.replace(".", "").replace(",", ".")
-    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw_num):
+    elif re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", raw_num):
         candidate = raw_num.replace(",", "")
     elif re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", raw_num):
         candidate = raw_num.replace(".", "")
-    elif re.fullmatch(r"\d+,\d{1,2}", raw_num):
+    elif re.fullmatch(r"\d+,\d+", raw_num):
         candidate = raw_num.replace(",", ".")
     elif re.fullmatch(r"\d+(?:\.\d+)?", raw_num):
         candidate = raw_num
