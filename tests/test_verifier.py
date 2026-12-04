@@ -509,3 +509,41 @@ def test_leading_zero_eu_decimal_and_thousands_disambiguation() -> None:
         assert r_eu_vs_125.verdict == Verdict.HALLUCINATION_BLOCKED
         assert "0,125 EUR" in r_eu_vs_125.unsupported_numbers
         assert r_neg_zero.verdict == Verdict.PASS
+
+
+def test_ambiguous_thousands_vs_decimal_resolved_by_locale_context() -> None:
+    # No locale evidence: legacy thousands reading stays (backward compatible).
+    assert extract_numbers("1,125 USD") == [("1125", "usd", "1,125 USD")]
+    assert extract_numbers("1.125 USD") == [("1125", "usd", "1.125 USD")]
+    # Unambiguous tokens in the same text pin the decimal separator.
+    assert ("1.125", "usd", "1,125 USD") in extract_numbers("Fee 1,125 USD, minimum 0,50 USD.")
+    assert ("1.125", "usd", "1.125 USD") in extract_numbers("Fee 1.125 USD, minimum 0.50 USD.")
+    assert ("1125", "eur", "1.125 EUR") in extract_numbers("Fee 1.125 EUR, deposit 2.500,75 EUR.")
+    assert ("1125", "usd", "1,125 USD") in extract_numbers("Fee 1,125 USD, deposit 2,500.75 USD.")
+    # Bare section numbers like 2.1 are not locale evidence.
+    assert ("1250", "eur", "1.250 EUR") in extract_numbers("Section 2.1: total 1.250 EUR.")
+    # Conflicting evidence falls back to the legacy reading.
+    assert ("1125", "plain", "1,125") in extract_numbers("0,5 and 0.5 then 1,125")
+
+    with _seeded_store() as store:
+        store.upsert_chunk("FX-US", "s1", "Transfer fee is 1.125 USD.")
+        store.upsert_chunk("FX-US2", "s1", "Transfer fee is 1.125 USD and minimum is 0.50 USD.")
+        store.upsert_chunk("FX-INT", "s1", "Transfer fee is 1125 USD.")
+        # Cross-locale literals with no context: unverifiable -> blocked (fail closed).
+        r_cross = evaluate_case(store, "Fee?", "Transfer fee is 1,125 USD [FX-US#s1].")
+        # Same literal still passes.
+        r_same = evaluate_case(store, "Fee?", "Transfer fee is 1.125 USD [FX-US#s1].")
+        # Source pins dot-decimal (1.125), answer claims 1125: 1000x hallucination blocked.
+        r_1000x = evaluate_case(store, "Fee?", "Transfer fee is 1125 USD [FX-US2#s1].")
+        # Answer pins comma-decimal via its own context, matching the source value 1.125.
+        r_eu_ok = evaluate_case(
+            store, "Fee?", "Transfer fee is 1,125 USD and minimum is 0,50 USD [FX-US2#s1]."
+        )
+        # US thousands formatting against a plain integer source keeps passing.
+        r_us_int = evaluate_case(store, "Fee?", "Transfer fee is 1,125 USD [FX-INT#s1].")
+        assert r_cross.verdict == Verdict.HALLUCINATION_BLOCKED
+        assert "1,125 USD" in r_cross.unsupported_numbers
+        assert r_same.verdict == Verdict.PASS
+        assert r_1000x.verdict == Verdict.HALLUCINATION_BLOCKED
+        assert r_eu_ok.verdict == Verdict.PASS
+        assert r_us_int.verdict == Verdict.PASS

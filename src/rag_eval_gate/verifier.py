@@ -203,8 +203,33 @@ def extract_citations(text: str) -> tuple[list[tuple[str, str]], list[str]]:
     return valid, malformed
 
 
-def _canonical_number(raw_num: str) -> str | None:
-    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+", raw_num):
+# Single separator + exactly 3 digits: "1,125" is 1125 (US) or 1.125 (EU); "1.125" the reverse.
+_AMBIGUOUS_NUM_RE = re.compile(r"[1-9]\d{0,2}([.,])\d{3}")
+
+
+def _decimal_sep_hint(text: str) -> str | None:
+    """Infer the decimal separator from unambiguous tokens in text; None if absent or conflicting."""
+    seps: set[str] = set()
+    for match in _NUMBER_RE.finditer(text):
+        raw = match.group("num")
+        if _AMBIGUOUS_NUM_RE.fullmatch(raw):
+            continue
+        has_unit = bool((match.group("pre") or "").strip() or (match.group("post") or "").strip())
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+|\d+,\d+", raw):
+            seps.add(",")
+        elif re.fullmatch(r"\d{1,3}(?:,\d{3})+\.\d+", raw) or (
+            # bare "2.1" is usually a section/version number, so only unit-bound or 0.x counts
+            re.fullmatch(r"\d+\.\d+", raw) and (has_unit or raw.startswith("0"))
+        ):
+            seps.add(".")
+    return seps.pop() if len(seps) == 1 else None
+
+
+def _canonical_number(raw_num: str, decimal_sep: str | None = None) -> str | None:
+    amb = _AMBIGUOUS_NUM_RE.fullmatch(raw_num)
+    if amb and decimal_sep == amb.group(1):
+        candidate = raw_num.replace(decimal_sep, ".")
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+", raw_num):
         candidate = raw_num.replace(".", "").replace(",", ".")
     elif re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", raw_num):
         candidate = raw_num.replace(",", "")
@@ -241,18 +266,35 @@ def _unit_kind(pre: str, post: str) -> str:
 
 def extract_numbers(text: str) -> list[tuple[str, str, str]]:
     """Extract (canonical_value, unit_kind, raw_display) from citation-stripped text."""
+    return [num[:3] for num in _extract_numbers(text)]
+
+
+def _clean_for_numbers(text: str) -> str:
+    return _ISO_DATE_RE.sub(" ", _LIST_PREFIX_RE.sub("", normalize_text(text)))
+
+
+def _extract_numbers(
+    text: str, context: str | None = None
+) -> list[tuple[str, str, str, str | None]]:
+    """Like extract_numbers, plus the separator of ambiguous tokens left unresolved.
+
+    The decimal separator is inferred from ``context`` (defaults to ``text``).
+    """
     cleaned = _LIST_PREFIX_RE.sub("", normalize_text(text))
-    found: list[tuple[str, str, str]] = []
+    found: list[tuple[str, str, str, str | None]] = []
+    hint = _decimal_sep_hint(_clean_for_numbers(text if context is None else context))
 
     def _mask_date(match: re.Match[str]) -> str:
         raw_date = match.group(1)
-        found.append((raw_date.replace("/", "-"), "date", raw_date))
+        found.append((raw_date.replace("/", "-"), "date", raw_date, None))
         return " " * len(match.group(0))
 
     without_dates = _ISO_DATE_RE.sub(_mask_date, cleaned)
     for match in _NUMBER_RE.finditer(without_dates):
         raw_num = match.group("num")
-        canon = _canonical_number(raw_num)
+        canon = _canonical_number(raw_num, hint)
+        amb = _AMBIGUOUS_NUM_RE.fullmatch(raw_num)
+        unresolved_sep = amb.group(1) if amb and hint is None else None
         if canon is None:
             continue
         is_neg = bool(match.group("sign") or match.group("sign_after"))
@@ -262,7 +304,7 @@ def extract_numbers(text: str) -> list[tuple[str, str, str]]:
         post = (match.group("post") or "").strip()
         unit = _unit_kind(pre, post)
         display = match.group(0).strip()
-        found.append((canon, unit, display))
+        found.append((canon, unit, display, unresolved_sep))
     return found
 
 
@@ -384,15 +426,24 @@ def _is_explicit_abstention(text: str) -> bool:
 
 
 def _number_supported(
-    num_tuple: tuple[str, str, str],
-    chunk_numbers: Sequence[tuple[str, str, str]],
+    num_tuple: tuple[str, str, str, str | None],
+    chunk_numbers: Sequence[tuple[str, str, str, str | None]],
 ) -> bool:
-    val, unit, _ = num_tuple
-    if unit == "date":
-        return any(c_val == val and c_unit == "date" for c_val, c_unit, _ in chunk_numbers)
-    if unit == "plain":
-        return any(c_val == val and c_unit != "date" for c_val, c_unit, _ in chunk_numbers)
-    return any(c_val == val and c_unit == unit for c_val, c_unit, _ in chunk_numbers)
+    val, unit, _, sep = num_tuple
+
+    def _matches(c_val: str, c_unit: str, c_sep: str | None) -> bool:
+        if c_val != val:
+            return False
+        # Unresolved "1,125" vs "1.125" may differ 1000x across locales: fail closed.
+        if sep and c_sep and sep != c_sep:
+            return False
+        if unit == "date":
+            return c_unit == "date"
+        if unit == "plain":
+            return c_unit != "date"
+        return c_unit == unit
+
+    return any(_matches(c_val, c_unit, c_sep) for c_val, c_unit, _, c_sep in chunk_numbers)
 
 
 def _entity_supported(
@@ -483,8 +534,8 @@ def evaluate_case(
             )
 
     if _is_explicit_abstention(norm_answer):
-        q_nums = extract_numbers(norm_question)
-        a_nums = extract_numbers(stripped_answer)
+        q_nums = _extract_numbers(norm_question)
+        a_nums = _extract_numbers(stripped_answer)
         extra_nums = [
             num[2] for num in a_nums if not _number_supported(num, q_nums)
         ]
@@ -591,12 +642,12 @@ def evaluate_case(
         combined_with_meta = " ".join(
             f"{c.doc_id} {c.section} {c.title} {c.content}" for c in resolved_chunks
         )
-        chunk_numbers = extract_numbers(combined_chunk_text)
+        chunk_numbers = _extract_numbers(combined_chunk_text)
         chunk_norm_tags = set(extract_normative_tags(combined_with_meta))
         folded_chunk_meta = fold_text(combined_with_meta)
         chunk_tokens = _content_tokens(combined_chunk_text)
 
-        for num in extract_numbers(sent_stripped):
+        for num in _extract_numbers(sent_stripped, context=stripped_answer):
             if not _number_supported(num, chunk_numbers):
                 unsupported_numbers.append(num[2])
                 sent_violations.append(
