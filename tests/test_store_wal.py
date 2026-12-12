@@ -201,3 +201,18 @@ def test_get_chunk_invalid_identifier_returns_none() -> None:
     with EvalCorpusStore(":memory:") as store:
         assert store.get_chunk("INVALID SPACE", "s1") is None
         assert store.get_chunk("D1", "s1\x00bad") is None
+
+
+def test_get_chunks_batch_and_external_wal_cache_invalidation(tmp_path: Path) -> None:
+    db_path = tmp_path / "batch_cache.db"
+    with EvalCorpusStore(db_path) as s1, EvalCorpusStore(db_path) as s2:
+        s1.upsert_chunk("DOC-1", "s1", "Retention period is 30 days.", title="Retention")
+        batch = s1.get_chunks_batch([("DOC-1", "s1"), ("DOC-1", "missing"), ("BAD ID", "s1")])
+        assert batch[("DOC-1", "s1")] is not None
+        assert batch[("DOC-1", "missing")] is None
+        assert batch[("BAD ID", "s1")] is None
+
+        # Warm s2 cache then update from s1; s2 must observe updated content via PRAGMA data_version
+        assert s2.get_chunk("DOC-1", "s1").content == "Retention period is 30 days."
+        s1.upsert_chunk("DOC-1", "s1", "Retention period is 60 days.", title="Retention")
+        assert s2.get_chunk("DOC-1", "s1").content == "Retention period is 60 days."

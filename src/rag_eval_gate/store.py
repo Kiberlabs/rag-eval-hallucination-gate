@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -20,8 +21,38 @@ import weakref
 _INIT_MAX_ATTEMPTS = 20
 _TX_MAX_ATTEMPTS = 20
 _MAX_QUERY_TOKENS = 32
+_MAX_CHUNK_CACHE = 256
+_MAX_SEARCH_CACHE = 16
+_BATCH_PAIR_LIMIT = 200
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_FTS_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _FTS_RESERVED = frozenset({"and", "or", "not", "near"})
+
+_UPSERT_CHUNK_SQL = """
+INSERT INTO corpus_chunks (doc_id, section, title, content, sha256, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(doc_id, section) DO UPDATE SET
+    title = excluded.title,
+    content = excluded.content,
+    sha256 = excluded.sha256,
+    created_at = excluded.created_at
+"""
+
+_CREATE_AI_TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS corpus_chunks_ai AFTER INSERT ON corpus_chunks BEGIN
+    INSERT INTO corpus_chunks_fts(rowid, doc_id, section, title, content)
+    VALUES (new.chunk_rowid, new.doc_id, new.section, new.title, new.content);
+END;
+"""
+
+_CREATE_AU_TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS corpus_chunks_au AFTER UPDATE ON corpus_chunks BEGIN
+    INSERT INTO corpus_chunks_fts(corpus_chunks_fts, rowid, doc_id, section, title, content)
+    VALUES ('delete', old.chunk_rowid, old.doc_id, old.section, old.title, old.content);
+    INSERT INTO corpus_chunks_fts(rowid, doc_id, section, title, content)
+    VALUES (new.chunk_rowid, new.doc_id, new.section, new.title, new.content);
+END;
+"""
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS corpus_chunks (
@@ -119,44 +150,74 @@ def _reject_null_bytes(value: str, field_name: str) -> str:
     return value
 
 
+@lru_cache(maxsize=2048)
+def _validate_identifier_cached(value: str) -> str | None:
+    if "\x00" in value:
+        return None
+    cleaned = value.strip() if value.isascii() else unicodedata.normalize("NFKC", value).strip()
+    if _IDENTIFIER_RE.fullmatch(cleaned):
+        return cleaned
+    return None
+
+
 def validate_identifier(value: str, field_name: str) -> str:
     """Validate doc_id or section against strict ASCII identifier boundaries."""
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
+    res = _validate_identifier_cached(value)
+    if res is not None:
+        return res
     _reject_null_bytes(value, field_name)
-    cleaned = unicodedata.normalize("NFKC", value).strip()
-    if not _IDENTIFIER_RE.fullmatch(cleaned):
-        raise ValueError(
-            f"{field_name} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$: {value!r}"
-        )
-    return cleaned
+    raise ValueError(
+        f"{field_name} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$: {value!r}"
+    )
 
 
-def sanitize_fts_query(query: str) -> list[str]:
-    """Extract safe FTS5 search tokens, neutralizing boolean/syntax injection."""
-    if not isinstance(query, str):
-        return []
+def _sanitize_fts_query_impl(query: str) -> tuple[str, ...]:
     _reject_null_bytes(query, "query")
-    normalized = unicodedata.normalize("NFKC", query)
-    folded = "".join(
-        ch for ch in unicodedata.normalize("NFKD", normalized) if not unicodedata.combining(ch)
-    ).lower()
-    raw_tokens = re.findall(r"[a-z0-9]+", folded)
+    if query.isascii():
+        folded = query.lower()
+    else:
+        normalized = unicodedata.normalize("NFKC", query)
+        decomposed = unicodedata.normalize("NFKD", normalized)
+        folded = "".join(
+            ch for ch in decomposed if not unicodedata.combining(ch)
+        ).lower()
     tokens: list[str] = []
     seen: set[str] = set()
-    for tok in raw_tokens:
+    for tok in _FTS_TOKEN_RE.findall(folded):
         if tok in _FTS_RESERVED or tok in seen:
             continue
         seen.add(tok)
         tokens.append(tok)
         if len(tokens) >= _MAX_QUERY_TOKENS:
             break
-    return tokens
+    return tuple(tokens)
+
+
+@lru_cache(maxsize=512)
+def _sanitize_fts_query_cached(query: str) -> tuple[str, ...]:
+    return _sanitize_fts_query_impl(query)
+
+
+def sanitize_fts_query(query: str) -> list[str]:
+    """Extract safe FTS5 search tokens, neutralizing boolean/syntax injection."""
+    if not isinstance(query, str):
+        return []
+    if len(query) <= 1024:
+        return list(_sanitize_fts_query_cached(query))
+    return list(_sanitize_fts_query_impl(query))
 
 
 def chunk_digest(doc_id: str, section: str, title: str, content: str) -> str:
     payload = f"{doc_id}#{section}\n{title}\n{content}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _normalize_text_field(value: str) -> str:
+    if value.isascii():
+        return value.strip()
+    return unicodedata.normalize("NFKC", value).strip()
 
 
 class EvalCorpusStore:
@@ -174,7 +235,13 @@ class EvalCorpusStore:
         self._lock = threading.RLock()
         self._closed = False
         self._tx_depth = 0
+        self._chunk_cache: dict[tuple[str, str], CorpusChunk | None] = {}
+        self._search_cache: dict[tuple[tuple[str, ...], int], list[SearchHit]] = {}
+        self._data_version: int = 0
         self._conn: sqlite3.Connection | None = self._open_with_retry()
+        if not self._is_memory and self._conn is not None:
+            row = self._conn.execute("PRAGMA data_version;").fetchone()
+            self._data_version = int(row[0]) if row else 0
         self._finalizer = weakref.finalize(self, _safe_close, self._conn)
 
     def _open_with_retry(self) -> sqlite3.Connection:
@@ -198,6 +265,7 @@ class EvalCorpusStore:
                         conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("PRAGMA foreign_keys=ON;")
+                conn.execute("PRAGMA temp_store=MEMORY;")
                 conn.executescript(SCHEMA_SQL)
                 return conn
             except sqlite3.OperationalError as exc:
@@ -221,6 +289,8 @@ class EvalCorpusStore:
         with self._lock:
             if not self._closed:
                 self._closed = True
+                self._chunk_cache.clear()
+                self._search_cache.clear()
                 self._finalizer.detach()
                 _safe_close(self._conn)
                 self._conn = None
@@ -258,12 +328,45 @@ class EvalCorpusStore:
                         conn.execute("ROLLBACK;")
                 except sqlite3.Error:
                     pass
+                if write:
+                    self._chunk_cache.clear()
+                    self._search_cache.clear()
                 raise
             else:
                 if conn.in_transaction:
                     conn.execute("COMMIT;")
             finally:
                 self._tx_depth -= 1
+
+    def _exec_read(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            conn = self._require_conn()
+            if self._tx_depth > 0:
+                return conn.execute(sql, params)
+            for attempt in range(_TX_MAX_ATTEMPTS):
+                try:
+                    return conn.execute(sql, params)
+                except sqlite3.OperationalError as exc:
+                    if _is_lock_error(exc) and attempt < _TX_MAX_ATTEMPTS - 1:
+                        time.sleep(0.01 * (attempt + 1) + random.uniform(0.0, 0.01))
+                        continue
+                    raise
+            raise sqlite3.OperationalError("Failed to execute SQLite read after retries")
+
+    def _sync_external_writes_locked(self) -> None:
+        if self._is_memory:
+            return
+        row = self._exec_read("PRAGMA data_version;").fetchone()
+        ver = int(row[0]) if row else 0
+        if ver != self._data_version:
+            self._data_version = ver
+            self._chunk_cache.clear()
+            self._search_cache.clear()
+
+    def _cache_put_chunk_locked(self, key: tuple[str, str], value: CorpusChunk | None) -> None:
+        if key not in self._chunk_cache and len(self._chunk_cache) >= _MAX_CHUNK_CACHE:
+            self._chunk_cache.clear()
+        self._chunk_cache[key] = value
 
     def upsert_chunk(
         self,
@@ -280,33 +383,31 @@ class EvalCorpusStore:
             raise ValueError("title and content must be strings")
         _reject_null_bytes(content, "content")
         _reject_null_bytes(title, "title")
-        clean_content = unicodedata.normalize("NFKC", content).strip()
-        clean_title = unicodedata.normalize("NFKC", title).strip()
+        clean_content = _normalize_text_field(content)
+        clean_title = _normalize_text_field(title)
         if not clean_content:
             raise ValueError("content must not be empty")
 
         digest = chunk_digest(clean_doc, clean_sec, clean_title, clean_content)
         now = datetime.now(timezone.utc).isoformat()
-        with self._transaction(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO corpus_chunks (doc_id, section, title, content, sha256, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(doc_id, section) DO UPDATE SET
-                    title = excluded.title,
-                    content = excluded.content,
-                    sha256 = excluded.sha256,
-                    created_at = excluded.created_at
-                """,
-                (clean_doc, clean_sec, clean_title, clean_content, digest, now),
-            )
-        return CorpusChunk(
+        chunk = CorpusChunk(
             doc_id=clean_doc,
             section=clean_sec,
             title=clean_title,
             content=clean_content,
             sha256=digest,
         )
+        with self._transaction(write=True) as conn:
+            conn.execute(
+                _UPSERT_CHUNK_SQL,
+                (clean_doc, clean_sec, clean_title, clean_content, digest, now),
+            )
+            self._search_cache.clear()
+            if self._tx_depth == 1:
+                self._cache_put_chunk_locked((clean_doc, clean_sec), chunk)
+            else:
+                self._chunk_cache.clear()
+        return chunk
 
     def ingest_chunks(self, records: Sequence[dict[str, Any]]) -> list[CorpusChunk]:
         """Atomically ingest a batch of chunk dicts into the WAL + FTS5 store."""
@@ -322,8 +423,8 @@ class EvalCorpusStore:
                 raise ValueError("chunk title and content must be strings")
             _reject_null_bytes(raw_content, "content")
             _reject_null_bytes(raw_title, "title")
-            clean_content = unicodedata.normalize("NFKC", raw_content).strip()
-            clean_title = unicodedata.normalize("NFKC", raw_title).strip()
+            clean_content = _normalize_text_field(raw_content)
+            clean_title = _normalize_text_field(raw_title)
             if not clean_content:
                 raise ValueError(f"chunk {clean_doc}#{clean_sec} has empty content")
             digest = chunk_digest(clean_doc, clean_sec, clean_title, clean_content)
@@ -337,19 +438,36 @@ class EvalCorpusStore:
                     sha256=digest,
                 )
             )
+        if not prepared:
+            with self._lock:
+                self._require_conn()
+            return results
+
         with self._transaction(write=True) as conn:
-            conn.executemany(
-                """
-                INSERT INTO corpus_chunks (doc_id, section, title, content, sha256, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(doc_id, section) DO UPDATE SET
-                    title = excluded.title,
-                    content = excluded.content,
-                    sha256 = excluded.sha256,
-                    created_at = excluded.created_at
-                """,
-                prepared,
-            )
+            use_deferred_fts = False
+            if len(prepared) >= 64:
+                cnt_row = conn.execute("SELECT COUNT(*) FROM corpus_chunks").fetchone()
+                existing_cnt = int(cnt_row[0]) if cnt_row else 0
+                use_deferred_fts = existing_cnt == 0 or len(prepared) >= (existing_cnt >> 1)
+
+            if use_deferred_fts:
+                conn.execute("DROP TRIGGER IF EXISTS corpus_chunks_ai;")
+                conn.execute("DROP TRIGGER IF EXISTS corpus_chunks_au;")
+                conn.executemany(_UPSERT_CHUNK_SQL, prepared)
+                conn.execute("INSERT INTO corpus_chunks_fts(corpus_chunks_fts) VALUES('rebuild');")
+                conn.execute(_CREATE_AI_TRIGGER_SQL)
+                conn.execute(_CREATE_AU_TRIGGER_SQL)
+            else:
+                conn.executemany(_UPSERT_CHUNK_SQL, prepared)
+
+            self._search_cache.clear()
+            if self._tx_depth == 1:
+                if len(results) >= _MAX_CHUNK_CACHE:
+                    self._chunk_cache.clear()
+                for chunk in results[-_MAX_CHUNK_CACHE:]:
+                    self._cache_put_chunk_locked((chunk.doc_id, chunk.section), chunk)
+            else:
+                self._chunk_cache.clear()
         return results
 
     def get_chunk(self, doc_id: str, section: str) -> CorpusChunk | None:
@@ -359,29 +477,120 @@ class EvalCorpusStore:
             clean_sec = validate_identifier(section, "section")
         except ValueError:
             return None
-        with self._transaction(write=False) as conn:
-            row = conn.execute(
+        key = (clean_doc, clean_sec)
+        with self._lock:
+            self._require_conn()
+            if self._tx_depth == 0:
+                self._sync_external_writes_locked()
+                if key in self._chunk_cache:
+                    return self._chunk_cache[key]
+            row = self._exec_read(
                 """
                 SELECT doc_id, section, title, content, sha256
                 FROM corpus_chunks
                 WHERE doc_id = ? AND section = ?
                 """,
-                (clean_doc, clean_sec),
+                key,
             ).fetchone()
-        if row is None:
-            return None
-        return CorpusChunk(
-            doc_id=str(row["doc_id"]),
-            section=str(row["section"]),
-            title=str(row["title"]),
-            content=str(row["content"]),
-            sha256=str(row["sha256"]),
-        )
+            chunk = (
+                CorpusChunk(
+                    doc_id=row[0],
+                    section=row[1],
+                    title=row[2],
+                    content=row[3],
+                    sha256=row[4],
+                )
+                if row is not None
+                else None
+            )
+            if self._tx_depth == 0:
+                self._cache_put_chunk_locked(key, chunk)
+            return chunk
+
+    def get_chunks_batch(
+        self, pairs: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], CorpusChunk | None]:
+        """Batch-fetch verified chunks by (doc_id, section) pairs with minimal SQLite round-trips."""
+        out: dict[tuple[str, str], CorpusChunk | None] = {}
+        clean_map: dict[tuple[str, str], tuple[str, str]] = {}
+        unique_clean: list[tuple[str, str]] = []
+        seen_clean: set[tuple[str, str]] = set()
+
+        for raw_doc, raw_sec in pairs:
+            raw_key = (raw_doc, raw_sec)
+            if raw_key in clean_map or raw_key in out:
+                continue
+            try:
+                clean_key = (
+                    validate_identifier(raw_doc, "doc_id"),
+                    validate_identifier(raw_sec, "section"),
+                )
+            except ValueError:
+                out[raw_key] = None
+                continue
+            clean_map[raw_key] = clean_key
+            if clean_key not in seen_clean:
+                seen_clean.add(clean_key)
+                unique_clean.append(clean_key)
+
+        if not unique_clean:
+            return out
+
+        with self._lock:
+            self._require_conn()
+            use_cache = self._tx_depth == 0
+            if use_cache:
+                self._sync_external_writes_locked()
+                missing = [k for k in unique_clean if k not in self._chunk_cache]
+            else:
+                missing = unique_clean
+
+            fetched: dict[tuple[str, str], CorpusChunk | None] = {}
+            if missing:
+                for start in range(0, len(missing), _BATCH_PAIR_LIMIT):
+                    batch = missing[start : start + _BATCH_PAIR_LIMIT]
+                    placeholders = ", ".join("(?, ?)" for _ in batch)
+                    flat_params: list[str] = []
+                    for d, s in batch:
+                        flat_params.append(d)
+                        flat_params.append(s)
+                    rows = self._exec_read(
+                        f"""
+                        WITH keys(d, s) AS (VALUES {placeholders})
+                        SELECT c.doc_id, c.section, c.title, c.content, c.sha256
+                        FROM keys
+                        JOIN corpus_chunks AS c
+                          ON c.doc_id = keys.d AND c.section = keys.s
+                        """,
+                        tuple(flat_params),
+                    ).fetchall()
+                    for row in rows:
+                        chunk = CorpusChunk(
+                            doc_id=row[0],
+                            section=row[1],
+                            title=row[2],
+                            content=row[3],
+                            sha256=row[4],
+                        )
+                        fetched[(chunk.doc_id, chunk.section)] = chunk
+                for k in missing:
+                    if k not in fetched:
+                        fetched[k] = None
+                    if use_cache:
+                        self._cache_put_chunk_locked(k, fetched[k])
+
+            for raw_key, clean_key in clean_map.items():
+                if use_cache and clean_key in self._chunk_cache:
+                    out[raw_key] = self._chunk_cache[clean_key]
+                else:
+                    out[raw_key] = fetched.get(clean_key)
+        return out
 
     def chunk_count(self) -> int:
-        with self._transaction(write=False) as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM corpus_chunks").fetchone()
-            return int(row["cnt"]) if row else 0
+        with self._lock:
+            self._require_conn()
+            row = self._exec_read("SELECT COUNT(*) AS cnt FROM corpus_chunks").fetchone()
+            return int(row[0]) if row else 0
 
     def search_corpus(self, query: str, *, limit: int = 5) -> list[SearchHit]:
         """Search corpus using sanitized FTS5 BM25 ranking."""
@@ -391,9 +600,19 @@ class EvalCorpusStore:
         tokens = sanitize_fts_query(query)
         if not tokens:
             return []
-        fts_expr = " OR ".join(f'"{tok}"' for tok in tokens)
-        with self._transaction(write=False) as conn:
-            rows = conn.execute(
+
+        cache_key = (tuple(tokens), safe_limit)
+        with self._lock:
+            self._require_conn()
+            use_cache = self._tx_depth == 0
+            if use_cache:
+                self._sync_external_writes_locked()
+                cached = self._search_cache.get(cache_key)
+                if cached is not None:
+                    return list(cached)
+
+            fts_expr = " OR ".join('"' + tok + '"' for tok in tokens)
+            rows = self._exec_read(
                 """
                 SELECT c.doc_id, c.section, c.title, c.content, c.sha256,
                        bm25(corpus_chunks_fts) AS rank
@@ -405,21 +624,25 @@ class EvalCorpusStore:
                 """,
                 (fts_expr, safe_limit),
             ).fetchall()
-        hits: list[SearchHit] = []
-        for row in rows:
-            hits.append(
-                SearchHit(
-                    chunk=CorpusChunk(
-                        doc_id=str(row["doc_id"]),
-                        section=str(row["section"]),
-                        title=str(row["title"]),
-                        content=str(row["content"]),
-                        sha256=str(row["sha256"]),
-                    ),
-                    rank=float(row["rank"]),
+
+            hits: list[SearchHit] = []
+            for row in rows:
+                chunk = CorpusChunk(
+                    doc_id=row[0],
+                    section=row[1],
+                    title=row[2],
+                    content=row[3],
+                    sha256=row[4],
                 )
-            )
-        return hits
+                if use_cache:
+                    self._cache_put_chunk_locked((chunk.doc_id, chunk.section), chunk)
+                hits.append(SearchHit(chunk=chunk, rank=float(row[5])))
+
+            if use_cache:
+                if len(self._search_cache) >= _MAX_SEARCH_CACHE:
+                    self._search_cache.clear()
+                self._search_cache[cache_key] = list(hits)
+            return hits
 
     def record_eval_run(
         self,
@@ -430,7 +653,7 @@ class EvalCorpusStore:
         """Persist an evaluation run scorecard to SQLite WAL."""
         clean_run = validate_identifier(run_id, "run_id")
         _reject_null_bytes(suite_name, "suite_name")
-        clean_suite = unicodedata.normalize("NFKC", suite_name).strip() or "default"
+        clean_suite = _normalize_text_field(suite_name) or "default"
         now = datetime.now(timezone.utc).isoformat()
         payload = json.dumps(summary, ensure_ascii=False, sort_keys=True)
         with self._transaction(write=True) as conn:
@@ -469,11 +692,12 @@ class EvalCorpusStore:
 
     def get_eval_run(self, run_id: str) -> dict[str, Any] | None:
         clean_run = validate_identifier(run_id, "run_id")
-        with self._transaction(write=False) as conn:
-            row = conn.execute(
+        with self._lock:
+            self._require_conn()
+            row = self._exec_read(
                 "SELECT scorecard_json FROM eval_runs WHERE run_id = ?",
                 (clean_run,),
             ).fetchone()
         if row is None:
             return None
-        return json.loads(str(row["scorecard_json"]))
+        return json.loads(str(row[0]))
