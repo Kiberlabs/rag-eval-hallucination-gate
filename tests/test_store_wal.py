@@ -216,3 +216,29 @@ def test_get_chunks_batch_and_external_wal_cache_invalidation(tmp_path: Path) ->
         assert s2.get_chunk("DOC-1", "s1").content == "Retention period is 30 days."
         s1.upsert_chunk("DOC-1", "s1", "Retention period is 60 days.", title="Retention")
         assert s2.get_chunk("DOC-1", "s1").content == "Retention period is 60 days."
+
+
+def test_get_chunks_batch_preserves_warm_hits_across_cache_eviction() -> None:
+    with EvalCorpusStore(":memory:") as store:
+        warm = store.upsert_chunk("WARM-DOC", "s0", "Warm cached policy clause.", title="Warm")
+        # Ingest >= 256 extra chunks so batch fetch triggers _MAX_CHUNK_CACHE (256) eviction
+        extra_pairs = [("WARM-DOC", "s0")]
+        records = [
+            {
+                "doc_id": f"COLD-{idx:03d}",
+                "section": "s1",
+                "title": "Cold",
+                "content": f"Cold chunk content {idx}.",
+            }
+            for idx in range(260)
+        ]
+        store.ingest_chunks(records)
+        # Re-warm WARM-DOC and clear cache of COLD entries by filling with misses, or directly verify warm + 260 uncached
+        store._chunk_cache.clear()
+        assert store.get_chunk("WARM-DOC", "s0") == warm
+        assert ("WARM-DOC", "s0") in store._chunk_cache
+        for idx in range(260):
+            extra_pairs.append((f"COLD-{idx:03d}", "s1"))
+        batch = store.get_chunks_batch(extra_pairs)
+        assert batch[("WARM-DOC", "s0")] == warm
+        assert batch[("COLD-259", "s1")] is not None

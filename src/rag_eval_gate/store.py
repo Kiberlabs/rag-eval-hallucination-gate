@@ -539,13 +539,18 @@ class EvalCorpusStore:
         with self._lock:
             self._require_conn()
             use_cache = self._tx_depth == 0
+            fetched: dict[tuple[str, str], CorpusChunk | None] = {}
             if use_cache:
                 self._sync_external_writes_locked()
-                missing = [k for k in unique_clean if k not in self._chunk_cache]
+                missing: list[tuple[str, str]] = []
+                for k in unique_clean:
+                    if k in self._chunk_cache:
+                        fetched[k] = self._chunk_cache[k]
+                    else:
+                        missing.append(k)
             else:
                 missing = unique_clean
 
-            fetched: dict[tuple[str, str], CorpusChunk | None] = {}
             if missing:
                 for start in range(0, len(missing), _BATCH_PAIR_LIMIT):
                     batch = missing[start : start + _BATCH_PAIR_LIMIT]
@@ -580,10 +585,7 @@ class EvalCorpusStore:
                         self._cache_put_chunk_locked(k, fetched[k])
 
             for raw_key, clean_key in clean_map.items():
-                if use_cache and clean_key in self._chunk_cache:
-                    out[raw_key] = self._chunk_cache[clean_key]
-                else:
-                    out[raw_key] = fetched.get(clean_key)
+                out[raw_key] = fetched.get(clean_key)
         return out
 
     def chunk_count(self) -> int:
