@@ -1,6 +1,10 @@
 # KiberLabs - RAG Evaluation & Hallucination Gate
 
 [![CI](https://github.com/Kiberlabs/rag-eval-hallucination-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/Kiberlabs/rag-eval-hallucination-gate/actions/workflows/ci.yml)
+[![Run on Apify Store](https://img.shields.io/badge/Run%20on-Apify%20Store-00C27A)](https://apify.com/amagalhaes/rag-citation-hallucination-gate)
+[![MCP Server](https://img.shields.io/badge/MCP-Deterministic%20Gates-1F6FEB)](https://github.com/Kiberlabs/mcp-deterministic-gates)
+
+> **Cloud Pay-Per-Event API & MCP:** Run this gate directly on [Apify Store (`amagalhaes/rag-citation-hallucination-gate`)](https://apify.com/amagalhaes/rag-citation-hallucination-gate) or connect it to Claude Desktop / Cursor via [`Kiberlabs/mcp-deterministic-gates`](https://github.com/Kiberlabs/mcp-deterministic-gates).
 
 A deterministic **Python 3.11+ RAG evaluation harness and inline citation hallucination gate** built with zero external runtime dependencies (`stdlib` + SQLite `WAL` + `FTS5`).
 
